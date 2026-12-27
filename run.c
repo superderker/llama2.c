@@ -16,6 +16,8 @@
 // ----------------------------------------------------------------------------
 // Transformer model
 
+unsigned long long matmul_calls = 0;
+
 typedef struct {
     int dim; // transformer dimension
     int hidden_dim; // for ffn layers
@@ -161,14 +163,27 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     memory_map_weights(weights, config, weights_ptr, shared_weights);
 }
 
+void init_gpu(float* w_host, size_t w_bytes, int max_n, int max_d);
+void free_gpu();
+
 void build_transformer(Transformer *t, char* checkpoint_path) {
     // read in the Config and the Weights from the checkpoint
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
+#ifdef USE_GPU_OPT
+    int max_n = t->config.dim > t->config.hidden_dim ? t->config.dim : t->config.hidden_dim;
+    int max_d = t->config.vocab_size > max_n ? t->config.vocab_size : max_n;
+
+    // we load weights into vram once
+    init_gpu(t->data + sizeof(Config)/sizeof(float), t->file_size - sizeof(Config), max_n, max_d);
+#endif
 }
 
 void free_transformer(Transformer* t) {
+#ifdef USE_GPU_OPT
+    free_gpu();
+#endif
     // close the memory mapping
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
@@ -214,7 +229,18 @@ void softmax(float* x, int size) {
     }
 }
 
+// implemented in matmul.cu
+void matmul_kernel_launcher(float* xout, float* x, float* w, int n, int d);
+void matmul_kernel_launcher_opt(float* xout, float* x, float* w, int n, int d);
+
 void matmul(float* xout, float* x, float* w, int n, int d) {
+    matmul_calls ++;
+
+#if defined(USE_GPU)
+    matmul_kernel_launcher(xout, x, w, n, d);
+#elif defined(USE_GPU_OPT)
+    matmul_kernel_launcher_opt(xout, x, w, n, d);
+#else
     // W (d,n) @ x (n,) -> xout (d,)
     // by far the most amount of time is spent inside this little function
     int i;
@@ -226,6 +252,7 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
         }
         xout[i] = val;
     }
+#endif
 }
 
 float* forward(Transformer* transformer, int token, int pos) {
@@ -744,8 +771,9 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int next;        // will store the next token in the sequence
     int token = prompt_tokens[0]; // kick off with the first token in the prompt
     int pos = 0;     // position in the sequence
+    int token_count = 0;
     while (pos < steps) {
-
+        token_count ++; 
         // forward the transformer to get logits for the next token
         float* logits = forward(transformer, token, pos);
 
@@ -776,7 +804,8 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     // report achieved tok/s (pos-1 because the timer starts after first iteration)
     if (pos > 1) {
         long end = time_in_ms();
-        fprintf(stderr, "achieved tok/s: %f\n", (pos-1) / (double)(end-start)*1000);
+        fprintf(stderr, "achieved tok/s: %f, total tokens: %d\n", (pos-1) / (double)(end-start)*1000, token_count);
+        printf("Total matmul calls: %llu. matmul calls/token: %llu\n", matmul_calls, matmul_calls/token_count);
     }
 
     free(prompt_tokens);
